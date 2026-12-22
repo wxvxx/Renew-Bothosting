@@ -196,7 +196,7 @@ def _activate_window():
         pass
 
 
-def _windows_mouse_click(x: int, y: int):
+def _windows_mouse_click(x: int, y: int) -> bool:
     try:
         user32 = ctypes.windll.user32
         user32.SetCursorPos(int(x), int(y))
@@ -204,25 +204,29 @@ def _windows_mouse_click(x: int, y: int):
         user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
         time.sleep(0.03)
         user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+        return True
     except Exception:
-        pass
+        return False
 
 
-def _os_click(x: int, y: int):
-    """OS 级真实鼠标点击, 对 Turnstile 最可靠。"""
+def _os_click(x: int, y: int) -> bool:
+    """OS 级真实鼠标点击, 对 Turnstile 最可靠; 返回是否真的发出点击。"""
     if os.name == "nt":
-        _windows_mouse_click(x, y)
-        return
+        return _windows_mouse_click(x, y)
     if not shutil.which("xdotool"):
-        return
+        return False
     _activate_window()
     try:
         subprocess.run(["xdotool", "mousemove", "--sync", str(int(x)), str(int(y))],
                        timeout=3, stderr=subprocess.DEVNULL)
         time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+        r = subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+        return r.returncode == 0
     except Exception:
-        os.system(f"xdotool mousemove {int(x)} {int(y)} click 1 2>/dev/null")
+        try:
+            return os.system(f"xdotool mousemove {int(x)} {int(y)} click 1 2>/dev/null") == 0
+        except Exception:
+            return False
 
 
 def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
@@ -261,32 +265,54 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
 
 
 def click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """点击 Turnstile 复选框; 命中即停。
+    """点击 Turnstile 复选框; 只有真的拿到 token 才算命中, 否则逐级降级。
 
-    1. sb.cdp.solve_captcha() —— SeleniumBase 官方方案, 自动定位组件并用
-       CDP 可信点击 (自带 Windows DPI 处理), 优先使用。
-    2. OS 级屏幕坐标点击 (skill 的 Tier-1, 含 dpr 校正) 作为备选。
-    3. sb.cdp.click_captcha() 作为最后兜底, 保留。
+    顺序按宿主环境取舍:
+    1. driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案, 走 pyautogui
+       真实点击, 专为 Xvfb/无显示头容器设计, GitHub Actions 上首选。
+    2. sb.cdp.solve_captcha() —— CDP 可信点击, 本地有头环境表现好。
+    3. skill 的 OS 级坐标点击 (Windows ctypes / Linux xdotool)。
+    4. sb.cdp.click_captcha() 兜底。
+
+    关键: 每一级都校验 token, 未命中才继续; 旧版无条件 return True 会把
+    兜底全部掐断, 这是 Actions 上失败的直接原因。
     """
+    def _hit(wait=1.5) -> bool:
+        time.sleep(wait)
+        return bool(turnstile_token(sb))
+
+    drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
-    # 1) SeleniumBase 官方 solve_captcha
+    # 1) UC 官方 GUI 点击 (Xvfb + pyautogui, 官方推荐)
+    if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
+        try:
+            print("🖱️ 调用 driver.uc_gui_click_captcha() ...")
+            drv.uc_gui_click_captcha()
+            if _hit(2.0):
+                return True
+            print("⚠️ uc_gui_click_captcha 未命中, 尝试下一级")
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 出错: {e}")
+
+    # 2) CDP solve_captcha
     if cdp is not None and hasattr(cdp, "solve_captcha"):
         try:
             print("🖱️ 调用 sb.cdp.solve_captcha() ...")
             cdp.solve_captcha()
-            time.sleep(2)
-            if turnstile_token(sb):
+            if _hit(2.0):
                 return True
             print("⚠️ solve_captcha 未命中, 尝试下一级")
         except Exception as e:
             print(f"⚠️ solve_captcha 出错: {e}")
 
-    # 2) skill 的 OS 级点击
+    # 3) skill 的 OS 级坐标点击
     if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
-        return True
+        if _hit(2.0):
+            return True
+        print("⚠️ 底层点击未拿到 token, 尝试兜底")
 
-    # 3) 最后兜底
+    # 4) 最后兜底
     try:
         if cdp is not None and hasattr(cdp, "click_captcha"):
             print("🖱️ 兜底调用 cdp.click_captcha ...")
