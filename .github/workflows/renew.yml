@@ -50,6 +50,7 @@ jobs:
           name: turnstile-debug
           path: |
             turnstile_debug.png
+            turnstile_after.png
             turnstile_failed.png
           if-no-files-found: ignore
 
