@@ -196,6 +196,41 @@ return {iframe: ifr, iframeSrc: ifrSrc, iframes: allIfr,
         win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight, window.devicePixelRatio]};
 """
 
+def _cdp_turnstile_iframes(sb):
+    """用 CDP 穿透 closed shadow root 找 Turnstile iframe (JS 看不到 closed shadow)。
+    返回 [{src, box:[x,y,w,h]}] (视口 CSS 坐标); 失败返回 None。"""
+    try:
+        doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
+    except Exception:
+        return None
+    out = []
+
+    def walk(n):
+        if n.get("nodeName") == "IFRAME":
+            attrs = n.get("attributes") or []
+            src = ""
+            for i in range(0, len(attrs) - 1, 2):
+                if attrs[i] == "src":
+                    src = attrs[i + 1]
+            if "cloudflare" in src or "challenge" in src:
+                box = None
+                try:
+                    m = sb.driver.execute_cdp_cmd(
+                        "DOM.getBoxModel", {"nodeId": n.get("nodeId")})["model"]["border"]
+                    box = [round(m[0]), round(m[1]), round(m[2] - m[0]), round(m[5] - m[1])]
+                except Exception:
+                    pass
+                out.append({"src": src[:110], "box": box,
+                            "hasDoc": bool(n.get("contentDocument"))})
+        for c in (n.get("children") or []):
+            walk(c)
+        for c in (n.get("shadowRoots") or []):
+            walk(c)
+
+    walk(doc.get("root", {}))
+    return out
+
+
 # ---------------- defaults (skill 调参项) ----------------
 FIRST_WAIT = 8.0        # 首次点击前的等待秒数
 CLICK_RETRY = 10.0      # 两次点击的基础间隔
@@ -379,6 +414,9 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
                   f"ts={st.get('ts')} win={st.get('win')}")
+            cdp_ifr = _cdp_turnstile_iframes(sb)
+            if cdp_ifr is not None:
+                print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
             if st.get("present") or st.get("iframe"):
                 tier = (clicks - 1) % 4
                 print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (方式 {tier + 1}/4)...")
