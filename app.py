@@ -151,6 +151,51 @@ var hr = hit.getBoundingClientRect();
 return {cx: Math.round(hr.x + %d), cy: Math.round(hr.y + hr.height / 2)};
 """
 
+# 现场状态快照: iframe 是否可见/位置、容器尺寸、token 长度、窗口几何
+TURNSTILE_STATE_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+var w = findWidget(document);
+var ifr = null, ifrSrc = '';
+if (w && w.tagName === 'IFRAME') {
+    var wr = w.getBoundingClientRect();
+    ifr = {x: Math.round(wr.x), y: Math.round(wr.y), w: Math.round(wr.width), h: Math.round(wr.height)};
+    ifrSrc = (w.src || '').slice(0, 90);
+}
+var inp = document.querySelector('input[name="cf-turnstile-response"]');
+var box = inp && inp.parentElement ? inp.parentElement.firstElementChild : null;
+var allIfr = document.querySelectorAll('iframe').length;
+var tok = '';
+try { if (window.turnstile && window.turnstile.getResponse) tok = window.turnstile.getResponse() || ''; } catch (e) {}
+if (!tok && inp) tok = inp.value || '';
+// 组件外壳 (CF 渲染时创建, 300x72 左右); 即使 iframe 在 closed shadow root 里
+// 看不到, 这个外壳也一定在, 用它判断组件是否已渲染。
+var wrapRect = null;
+if (inp && inp.parentElement) {
+    var wr = inp.parentElement.getBoundingClientRect();
+    wrapRect = {x: Math.round(wr.x), y: Math.round(wr.y), w: Math.round(wr.width), h: Math.round(wr.height)};
+}
+return {iframe: ifr, iframeSrc: ifrSrc, iframes: allIfr,
+        box: box ? [box.offsetWidth, box.offsetHeight, box.innerHTML.length] : null,
+        present: !!inp, wrapRect: wrapRect,
+        token: tok.length, ts: typeof window.turnstile,
+        win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight, window.devicePixelRatio]};
+"""
+
 # ---------------- defaults (skill 调参项) ----------------
 FIRST_WAIT = 8.0        # 首次点击前的等待秒数
 CLICK_RETRY = 10.0      # 两次点击的基础间隔
@@ -252,9 +297,10 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
         bar = int(parts[2] or 800) - int(parts[3] or 768)   # 浏览器边框高度
         dpr = float(parts[4] or 1) or 1.0
-        # Windows 下 screenX/Y 与 client 坐标同处物理像素空间, 需先除回缩放比
-        ax = int(int(coords["cx"]) / dpr) + sx
-        ay = int(int(coords["cy"]) / dpr) + sy + bar
+        # screenX/Y 与 client 坐标同处 CSS 像素空间; 进程 DPI-unaware 时
+        # SetCursorPos 也按逻辑坐标处理, 直接用 CSS 坐标相加即可。
+        ax = int(coords["cx"]) + sx
+        ay = int(coords["cy"]) + sy + bar
         print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
         _os_click(ax, ay)
         time.sleep(3)
@@ -264,72 +310,58 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
         return False
 
 
-def click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """点击 Turnstile 复选框; 只有真的拿到 token 才算命中, 否则逐级降级。
-
-    顺序按宿主环境取舍:
-    1. driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案, 走 pyautogui
-       真实点击, 专为 Xvfb/无显示头容器设计, GitHub Actions 上首选。
-    2. sb.cdp.solve_captcha() —— CDP 可信点击, 本地有头环境表现好。
-    3. skill 的 OS 级坐标点击 (Windows ctypes / Linux xdotool)。
-    4. sb.cdp.click_captcha() 兜底。
-
-    关键: 每一级都校验 token, 未命中才继续; 旧版无条件 return True 会把
-    兜底全部掐断, 这是 Actions 上失败的直接原因。
+def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
+    """单次点击尝试, 按 tier 轮换方式 (每轮只点一次, 不连点, 避免打断验证):
+    0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
+    1: sb.cdp.solve_captcha()        —— CDP 可信点击
+    2: OS 级坐标点击 (Windows ctypes / Linux xdotool, 含 dpr 校正)
+    3: sb.cdp.click_captcha()        —— 兜底
+    返回是否真的发出了点击 (token 是否出现由外层轮询判断)。
     """
-    def _hit(wait=1.5) -> bool:
-        time.sleep(wait)
-        return bool(turnstile_token(sb))
-
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
-    # 1) UC 官方 GUI 点击 (Xvfb + pyautogui, 官方推荐)
-    if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
-        try:
-            print("🖱️ 调用 driver.uc_gui_click_captcha() ...")
-            drv.uc_gui_click_captcha()
-            if _hit(2.0):
+    if tier == 0:
+        if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
+            try:
+                print("🖱️ 调用 driver.uc_gui_click_captcha() ...")
+                drv.uc_gui_click_captcha()
                 return True
-            print("⚠️ uc_gui_click_captcha 未命中, 尝试下一级")
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 出错: {e}")
+            except Exception as e:
+                print(f"⚠️ uc_gui_click_captcha 出错: {e}")
+        return False
 
-    # 2) CDP solve_captcha
-    if cdp is not None and hasattr(cdp, "solve_captcha"):
-        try:
-            print("🖱️ 调用 sb.cdp.solve_captcha() ...")
-            cdp.solve_captcha()
-            if _hit(2.0):
+    if tier == 1:
+        if cdp is not None and hasattr(cdp, "solve_captcha"):
+            try:
+                print("🖱️ 调用 sb.cdp.solve_captcha() ...")
+                cdp.solve_captcha()
                 return True
-            print("⚠️ solve_captcha 未命中, 尝试下一级")
-        except Exception as e:
-            print(f"⚠️ solve_captcha 出错: {e}")
+            except Exception as e:
+                print(f"⚠️ solve_captcha 出错: {e}")
+        return False
 
-    # 3) skill 的 OS 级坐标点击
-    if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
-        if _hit(2.0):
+    if tier == 2:
+        if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
             return True
-        print("⚠️ 底层点击未拿到 token, 尝试兜底")
+        return False
 
-    # 4) 最后兜底
-    try:
+    if tier == 3:
         if cdp is not None and hasattr(cdp, "click_captcha"):
-            print("🖱️ 兜底调用 cdp.click_captcha ...")
-            cdp.click_captcha()
-            return True
-        print("⚠️ 当前 SeleniumBase 版本无 cdp.click_captcha")
-    except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
+            try:
+                print("🖱️ 调用 sb.cdp.click_captcha() ...")
+                cdp.click_captcha()
+                return True
+            except Exception as e:
+                print(f"⚠️ click_captcha 出错: {e}")
+        return False
     return False
 
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=FIRST_WAIT,
+def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                     click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD) -> bool:
-    """轮询 token; 组件存在时周期性点击复选框; 拿到 token 立即返回 True。
-
-    该站常为 invisible/managed 模式: token 会自动出现, 点击反而会打断,
-    所以只在"组件可见"时才点击, 组件消失仅继续等待。
+    """轮询 token; 每轮最多点一次, 轮换 4 种点击方式; 点击后等满一轮看 token。
+    组件不可见 (invisible/managed 模式) 时不点击, 只等 token 自动出现。
     """
     if turnstile_token(sb):
         return True
@@ -343,12 +375,20 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=FIRST_WAIT,
             return True
         if time.time() >= next_click:
             clicks += 1
-            coords = js(sb, TS_COORDS_JS % xpad)
-            if coords:
-                print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-                click_turnstile(sb, xpad=xpad)
+            st = js(sb, TURNSTILE_STATE_JS, {}) or {}
+            print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
+                  f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
+                  f"ts={st.get('ts')} win={st.get('win')}")
+            if st.get("present") or st.get("iframe"):
+                tier = (clicks - 1) % 4
+                print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (方式 {tier + 1}/4)...")
+                click_turnstile(sb, tier=tier, xpad=xpad)
+                try:
+                    sb.save_screenshot("turnstile_debug.png")
+                except Exception:
+                    pass
             else:
-                print(f"⏳ {tag}组件未渲染(invisible模式?), 继续等待 token... (第 {clicks} 轮)")
+                print(f"⏳ {tag}组件尚未渲染, 不点击, 等待 token...")
             next_click = time.time() + click_retry + random.uniform(0, click_jitter)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
@@ -356,7 +396,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=FIRST_WAIT,
     return ok
 
 
-def handle_turnstile(sb, timeout=90, tag="Turnstile") -> bool:
+def handle_turnstile(sb, timeout=120, tag="Turnstile") -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT)
 # 获取当前出口ip
@@ -467,13 +507,16 @@ def main():
 
                 if wait_turnstile_present(sb):
                     if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                        print("❌ 登录界面的 Turnstile 验证失败, 打印现场诊断:")
                         try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
+                            diag_turnstile_dom(sb)
+                        except Exception:
+                            pass
+                        try:
+                            sb.save_screenshot("turnstile_failed.png")
+                            print("📸 已保存失败截图: turnstile_failed.png")
+                        except Exception:
+                            pass
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
@@ -558,6 +601,16 @@ def main():
                 print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
 
             if not turnstile_passed:
+                print("❌ Turnstile 验证最终未通过, 打印现场诊断:")
+                try:
+                    diag_turnstile_dom(sb)
+                except Exception:
+                    pass
+                try:
+                    sb.save_screenshot("turnstile_failed.png")
+                    print("📸 已保存失败截图: turnstile_failed.png")
+                except Exception:
+                    pass
                 print("❌ Turnstile 验证最终未通过，脚本退出")
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
