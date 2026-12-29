@@ -43,7 +43,7 @@ jobs:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
-          python app.py
+          python main.py
 
       # - name: 📤 上传 Turnstile 调试截图
       #   if: always()
